@@ -1,46 +1,49 @@
-// agent/main.cpp — нативный Windows-агент, C++20, Winsock2, WS-клиент вручную
-// подключается к wss:// через TLS — для простоты используем ws:// через прокси/туннель;
-// ниже — рабочий каркас: TCP -> HTTP Upgrade -> JSON-команды + манипуляция мышью/клавиатурой
+// C++20, Windows x64, ixwebsocket + wss://, MSVC
+// cmake -S agent -B agent/build && cmake --build agent/build --config Release
 #include <winsock2.h>
-#include <ws2tcpip.h>
 #include <windows.h>
+#include <ixwebsocket/IXWebSocket.h>
+#include <ixwebsocket/IXNetSystem.h>
 #include <string>
-#include <thread>
+#include <sstream>
 #include <atomic>
-#include <mutex>
+#include <thread>
 #include <vector>
 #include <cstdio>
 
-#pragma comment(lib, "ws2_32.lib")
-
-static const char* HOST = "rcosmos.onrender.com";
-static const int   PORT = 80; // Render работает через 443; для TLS нужен OpenSSL — см. примечание
+static const std::string WSS_URL = "wss://rcosmos.onrender.com/ws?role=client";
 static std::atomic<bool> running{true};
-static SOCKET sock = INVALID_SOCKET;
+static ix::WebSocket webSocket;
 
-// --- base64 ---
-static std::string b64(const std::string& in) {
-    static const char* T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out; int val = 0, valb = -6;
-    for (unsigned char c : in) { val = (val << 8) + c; valb += 8; while (valb >= 0) { out.push_back(T[(val >> valb) & 0x3F]); valb -= 6; } }
-    if (valb > -6) out.push_back(T[((val << 8) >> (valb + 8)) & 0x3F]);
-    while (out.size() % 4) out.push_back('=');
+static std::string run_cmd(const std::string& cmd) {
+    FILE* f = _popen(("cmd.exe /c " + cmd + " 2>&1").c_str(), "r");
+    if (!f) return "popen failed";
+    std::string out; char buf[4096];
+    while (fgets(buf, sizeof(buf), f)) out += buf;
+    _pclose(f);
     return out;
 }
 
-// --- JSON-экранирование (упрощённо) ---
 static std::string esc(const std::string& s) {
-    std::string o; for (char c : s) { if (c == '"' || c == '\\') o.push_back('\\'); o.push_back(c); } return o;
+    std::string o;
+    for (char c : s) {
+        if (c == '"' || c == '\\') o.push_back('\\');
+        if (c == '\n') o += "\\n";
+        else if (c == '\r') o += "\\r";
+        else if (c == '\t') o += "\\t";
+        else o.push_back(c);
+    }
+    return o;
 }
 
-static void sendText(const std::string& s) {
-    // одна текстовая WS-фрейм, без маски (клиент обязан маскировать — здесь упрощённо)
-    std::vector<unsigned char> f;
-    f.push_back(0x81);
-    if (s.size() < 126) f.push_back((unsigned char)s.size());
-    else { f.push_back(126); f.push_back((s.size() >> 8) & 0xFF); f.push_back(s.size() & 0xFF); }
-    f.insert(f.end(), s.begin(), s.end());
-    send(sock, (const char*)f.data(), (int)f.size(), 0);
+static std::string find_val(const std::string& json, const std::string& key) {
+    size_t p = json.find("\"" + key + "\"");
+    if (p == std::string::npos) return "";
+    p = json.find(':', p); if (p == std::string::npos) return "";
+    p = json.find('"', p); if (p == std::string::npos) return "";
+    size_t e = json.find('"', p + 1);
+    if (e == std::string::npos) return "";
+    return json.substr(p + 1, e - p - 1);
 }
 
 static void click(int x, int y) {
@@ -49,57 +52,78 @@ static void click(int x, int y) {
     mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
 }
 
-int main() {
-    WSADATA wsa; WSAStartup(MAKEWORD(2, 2), &wsa);
-    addrinfo* res = nullptr, hints{};
-    hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM;
-    getaddrinfo(HOST, std::to_string(PORT).c_str(), &hints, &res);
-
-    sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    connect(sock, res->ai_addr, (int)res->ai_addrlen);
-    freeaddrinfo(res);
-
-    // HTTP Upgrade -> WebSocket
-    std::string req =
-        "GET /ws?role=client HTTP/1.1\r\n"
-        "Host: rcosmos.onrender.com\r\n"
-        "Upgrade: websocket\r\n"
-        "Connection: Upgrade\r\n"
-        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-        "Sec-WebSocket-Version: 13\r\n\r\n";
-    send(sock, req.c_str(), (int)req.size(), 0);
-
-    char buf[4096];
-    int n = recv(sock, buf, sizeof(buf), 0);
-    if (n <= 0) return 1;
-
-    // hello
-    sendText("{\"type\":\"hello\",\"role\":\"client\",\"ua\":\"agent-win\",\"host\":\"win\"}");
-
-    // цикл чтения (упрощённый разбор текстовых фреймов)
-    std::string acc;
-    while (running) {
-        int r = recv(sock, buf, sizeof(buf), 0);
-        if (r <= 0) break;
-        acc.append(buf, r);
-        for (;;) {
-            if (acc.size() < 2) break;
-            unsigned char op = acc[0] & 0x0F;
-            unsigned char len = acc[1] & 0x7F;
-            size_t off = 2, plen = len;
-            if (len == 126) { if (acc.size() < 4) break; plen = ((unsigned char)acc[2] << 8) | (unsigned char)acc[3]; off = 4; }
-            if (acc.size() < off + plen) break;
-            std::string payload = acc.substr(off, plen);
-            acc.erase(0, off + plen);
-            if (op == 1 && payload.find("\"op\":\"mouse\"") != std::string::npos) {
-                // примитивный разбор x/y
-                int x = 0, y = 0;
-                auto p = payload.find("\"x\":"); if (p != std::string::npos) x = atoi(payload.c_str() + p + 4);
-                auto q = payload.find("\"y\":"); if (q != std::string::npos) y = atoi(payload.c_str() + q + 4);
-                click(x, y);
-            }
+static void press_key(const std::string& key) {
+    if (key == "Enter") keybd_event(VK_RETURN, 0, 0, 0), keybd_event(VK_RETURN, 0, KEYEVENTF_KEYUP, 0);
+    else if (key == "Backspace") keybd_event(VK_BACK, 0, 0, 0), keybd_event(VK_BACK, 0, KEYEVENTF_KEYUP, 0);
+    else if (key == "Tab") keybd_event(VK_TAB, 0, 0, 0), keybd_event(VK_TAB, 0, KEYEVENTF_KEYUP, 0);
+    else if (key == "Escape") keybd_event(VK_ESCAPE, 0, 0, 0), keybd_event(VK_ESCAPE, 0, KEYEVENTF_KEYUP, 0);
+    else if (key.size() == 1) {
+        SHORT vk = VkKeyScanA(key[0]);
+        if (vk != -1) {
+            keybd_event((BYTE)vk, 0, 0, 0);
+            keybd_event((BYTE)vk, 0, KEYEVENTF_KEYUP, 0);
         }
     }
-    closesocket(sock); WSACleanup();
+}
+
+static void handle_cmd(const std::string& json) {
+    std::string op = find_val(json, "op");
+    std::string result;
+    bool ok = true;
+
+    if (op == "exec") {
+        result = run_cmd(find_val(json, "cmd"));
+    } else if (op == "sysinfo") {
+        char host[256]; DWORD sz = sizeof(host); GetComputerNameA(host, &sz);
+        char user[256]; DWORD usz = sizeof(user); GetUserNameA(user, &usz);
+        result = std::string("host=") + host + " user=" + user;
+    } else if (op == "open_url") {
+        ShellExecuteA(nullptr, "open", find_val(json, "url").c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        result = "ok";
+    } else if (op == "lock") {
+        LockWorkStation();
+        result = "locked";
+    } else if (op == "msg") {
+        MessageBoxA(nullptr, find_val(json, "text").c_str(), "notice", MB_OK);
+        result = "shown";
+    } else if (op == "mouse") {
+        int x = atoi(find_val(json, "x").c_str());
+        int y = atoi(find_val(json, "y").c_str());
+        click(x, y);
+        result = "clicked";
+    } else if (op == "key") {
+        press_key(find_val(json, "key"));
+        result = "sent";
+    } else {
+        ok = false;
+        result = "unknown_op";
+    }
+
+    std::string reply = "{\"type\":\"result\",\"op\":\"" + esc(op) +
+                        "\",\"ok\":" + (ok ? "true" : "false") +
+                        ",\"data\":\"" + esc(result) + "\"}";
+    webSocket.send(reply);
+}
+
+int main() {
+    ix::initNetSystem();
+
+    webSocket.setUrl(WSS_URL);
+    webSocket.setOnMessageCallback([](const ix::WebSocketMessagePtr& msg) {
+        if (msg->type == ix::WebSocketMessageType::Open) {
+            webSocket.send("{\"type\":\"hello\",\"role\":\"client\",\"ua\":\"agent-win\",\"host\":\"win\"}");
+        } else if (msg->type == ix::WebSocketMessageType::Message) {
+            if (msg->str.find("\"type\":\"cmd\"") != std::string::npos) {
+                handle_cmd(msg->str);
+            }
+        }
+    });
+
+    webSocket.start();
+    while (running) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+    webSocket.stop();
+    ix::uninitNetSystem();
     return 0;
 }
