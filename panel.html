@@ -127,7 +127,7 @@ requestAnimationFrame(frame);
 const WS_URL=location.origin.replace(/^http/,'ws');
 const $=s=>document.querySelector(s);
 const badge=$('#connBadge');
-let ws,targetId=null,pc=null;
+let ws,targetId=null,pc=null,dc=null;
 function log(msg,cls=''){
   const l=$('#log');const d=document.createElement('div');
   d.className=cls;d.textContent=msg;l.appendChild(d);l.scrollTop=l.scrollHeight;
@@ -150,6 +150,10 @@ function connect(){
       if(!pc){
         pc=new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'}]});
         pc.ontrack=ev=>{$('#screen').srcObject=ev.streams[0]};
+        pc.ondatachannel=ev=>{
+          dc=ev.channel;
+          dc.onmessage=e2=>{try{onClient(JSON.parse(e2.data));}catch{}};
+        };
         pc.onicecandidate=ev=>ev.candidate&&send({type:'ice',cand:ev.candidate});
       }
       await pc.setRemoteDescription(m.sdp);
@@ -159,10 +163,7 @@ function connect(){
     }
     if(m.from&&m.type==='answer'){await pc?.setRemoteDescription(m.sdp);return}
     if(m.from&&m.type==='ice'){await pc?.addIceCandidate(m.cand).catch(()=>{});return}
-    if(m.from&&m.type==='result'){
-      log(`${m.op} → ${m.ok?'ok':'ERR: '+m.error}${m.data?' · '+JSON.stringify(m.data).slice(0,120):''}`,
-        m.ok?'ok':'err');
-    }
+    if(m.from&&m.type==='result'){onClient(m);return}
   };
 }
 connect();
@@ -170,12 +171,24 @@ function send(payload){
   if(!ws||ws.readyState!==1||!targetId)return;
   ws.send(JSON.stringify({type:'relay',to:targetId,payload}));
 }
-function cmd(op,args){send({type:'cmd',op,args})}
+function onClient(m){
+  log(`${m.op} → ${m.ok?'ok':'ERR: '+m.error}${m.data?' · '+JSON.stringify(m.data).slice(0,120):''}`,
+    m.ok?'ok':'err');
+}
+function cmd(op,args){
+  const payload={type:'cmd',op,args};
+  // сначала по DataChannel, потом WS
+  if(dc&&dc.readyState==='open'){
+    try{dc.send(JSON.stringify(payload));return;}catch{}
+  }
+  send(payload);
+}
 $('#target').onchange=e=>{targetId=e.target.value||null;log('цель: '+targetId)};
 $('#refresh').onclick=()=>ws?.send(JSON.stringify({type:'list'}));
 $('#reconnect').onclick=()=>ws?.close();
 $('#clear').onclick=()=>{$('#log').textContent=''};
-$('#share').onclick=()=>{if(!targetId)return log('сначала выбери цель','err');cmd('share_screen')};
+$('#share').onclick=()=>{if(!targetId)return log('сначала выбери цель','err');
+  send({type:'share_req'});};
 document.querySelectorAll('[data-op]').forEach(b=>b.onclick=()=>cmd(b.dataset.op));
 $('#openurl').onclick=()=>cmd('open_url',{url:$('#url').value});
 $('#setclip').onclick=()=>cmd('clipboard_write',{text:$('#clipt').value});
@@ -194,7 +207,7 @@ pad.addEventListener('touchmove',e=>{
   moved+=Math.abs(dx)+Math.abs(dy);
   knob.style.left=(50+Math.max(-42,Math.min(42,(p.x-.5)*160)))+'%';
   knob.style.top=(50+Math.max(-42,Math.min(42,(p.y-.5)*160)))+'%';
-  if(Math.abs(dy)>.02)send({type:'cmd',op:'pad_wheel',args:{dy:-dy*600}});
+  if(Math.abs(dy)>.02)cmd('pad_wheel',{dy:-dy*600});
   e.preventDefault();
 },{passive:false});
 pad.addEventListener('touchend',e=>{
