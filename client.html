@@ -78,8 +78,9 @@ requestAnimationFrame(frame);
 
 const WS_URL = location.origin.replace(/^http/, 'ws');
 const dot=document.getElementById('dot'),st=document.getElementById('st');
-let ws,pc;
+let ws, pc, dc, myId, panelId, sharePc, shareDc;
 function setStatus(on,text){dot.classList.toggle('off',!on);st.textContent=text}
+
 function connect(){
   ws=new WebSocket(WS_URL);
   ws.onopen=()=>{setStatus(true,'онлайн');
@@ -87,15 +88,37 @@ function connect(){
   ws.onclose=()=>{setStatus(false,'переподключение…');setTimeout(connect,2000)};
   ws.onmessage=async e=>{
     const m=JSON.parse(e.data);
-    if(m.type==='offer')return onOffer(m);
-    if(m.type==='answer')return pc&&pc.setRemoteDescription(m.sdp);
-    if(m.type==='ice')return pc&&pc.addIceCandidate(m.cand).catch(()=>{});
-    if(m.type==='cmd')return handle(m);
+    if(m.type==='id'){myId=m.id;return}
+    if(m.from&&m.type==='offer')return onOffer(m);
+    if(m.from&&m.type==='answer')return pc&&pc.setRemoteDescription(m.sdp);
+    if(m.from&&m.type==='ice')return pc&&pc.addIceCandidate(m.cand).catch(()=>{});
+    if(m.from&&m.type==='cmd')return handle(m);
+    if(m.from&&m.type==='share_req')return shareScreen(m.from);
   };
 }
+
+function replyTo(panel, payload) {
+  // 1) по DataChannel, если открыт
+  if (shareDc && shareDc.readyState === 'open') {
+    try { shareDc.send(JSON.stringify(payload)); return; } catch {}
+  }
+  if (dc && dc.readyState === 'open') {
+    try { dc.send(JSON.stringify(payload)); return; } catch {}
+  }
+  // 2) fallback — по WS-релею
+  if (ws && ws.readyState === 1 && (panel || panelId)) {
+    ws.send(JSON.stringify({ type: 'relay', to: panel || panelId, payload }));
+  }
+}
+
 async function onOffer({sdp,from}){
+  panelId = from;
   if(!pc){
     pc=new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'}]});
+    pc.ondatachannel = ev => {
+      dc = ev.channel;
+      dc.onmessage = e => { try { handle(JSON.parse(e.data)); } catch {} };
+    };
     pc.onicecandidate=ev=>ev.candidate&&ws.send(JSON.stringify(
       {type:'relay',to:from,payload:{type:'ice',cand:ev.candidate}}));
   }
@@ -104,19 +127,27 @@ async function onOffer({sdp,from}){
   await pc.setLocalDescription(ans);
   ws.send(JSON.stringify({type:'relay',to:from,payload:{type:'answer',sdp:ans}}));
 }
+
 async function shareScreen(from){
+  panelId = from;
   const stream=await navigator.mediaDevices.getDisplayMedia({video:true,audio:false});
   const p=new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'}]});
   stream.getTracks().forEach(t=>p.addTrack(t,stream));
+  // DataChannel для команд по тому же соединению
+  shareDc = p.createDataChannel('cmd');
+  shareDc.onmessage = e => { try { handle(JSON.parse(e.data)); } catch {} };
   p.onicecandidate=ev=>ev.candidate&&ws.send(JSON.stringify(
     {type:'relay',to:from,payload:{type:'ice',cand:ev.candidate}}));
   const offer=await p.createOffer();
   await p.setLocalDescription(offer);
   ws.send(JSON.stringify({type:'relay',to:from,payload:{type:'offer',sdp:offer}}));
-  pc=p;
+  pc = p; dc = shareDc;
+  stream.getVideoTracks()[0].onended = () => { try { p.close(); } catch {} };
 }
+
 async function handle(cmd){
-  const {op,args={},from}=cmd;const out={type:'result',op,ok:true};
+  const {op,args={},from}=cmd;
+  const out={type:'result',op,ok:true};
   try{
     switch(op){
       case 'open_url':window.open(args.url,'_blank');break;
@@ -142,17 +173,16 @@ async function handle(cmd){
         rec.ondataavailable=e=>chunks.push(e.data);
         rec.onstop=()=>{const blob=new Blob(chunks,{type:'audio/webm'});
           const fr=new FileReader();
-          fr.onload=()=>ws.send(JSON.stringify(
-            {type:'relay',to:from,payload:{type:'result',op,ok:true,data:fr.result}}));
+          fr.onload=()=>replyTo(from||panelId,{type:'result',op,ok:true,data:fr.result});
           fr.readAsDataURL(blob);s.getTracks().forEach(t=>t.stop())};
         rec.start();setTimeout(()=>rec.stop(),args.ms||3000);return;}
-      case 'share_screen':await shareScreen(from);return;
+      case 'share_screen':await shareScreen(from||panelId);return;
       case 'pad_click':{const el=document.elementFromPoint(args.x,args.y);el?.click();break;}
       case 'pad_wheel':window.scrollBy(0,args.dy||100);break;
       default:out.ok=false;out.error='неизвестная операция';
     }
   }catch(err){out.ok=false;out.error=String(err)}
-  ws.send(JSON.stringify({type:'relay',to:from,payload:out}));
+  replyTo(from||panelId, out);
 }
 connect();
 </script>
