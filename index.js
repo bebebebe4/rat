@@ -31,6 +31,7 @@ wss.on('connection', ws => {
     if (m.type === 'hello') {
       ws.role = m.role;
       ws.ua = m.ua || '';
+      ws.host = m.host || '';
       ws.send(JSON.stringify({ type: 'id', id }));
       broadcastPanels();
       return;
@@ -40,6 +41,13 @@ wss.on('connection', ws => {
     if (m.type === 'relay') {
       const t = clients.get(m.to);
       if (t && t.readyState === 1) t.send(JSON.stringify({ ...m.payload, from: id }));
+      return;
+    }
+
+    // агент отвечает напрямую на свой id
+    if (m.to) {
+      const t = clients.get(m.to);
+      if (t && t.readyState === 1) t.send(JSON.stringify(m));
     }
   });
 
@@ -49,7 +57,7 @@ wss.on('connection', ws => {
 function broadcastPanels() {
   const list = [...clients.values()]
     .filter(c => c.role === 'client')
-    .map(c => ({ id: c.id, ua: c.ua }));
+    .map(c => ({ id: c.id, ua: c.ua, host: c.host }));
   for (const c of clients.values())
     if (c.role === 'panel') c.send(JSON.stringify({ type: 'clients', list }));
 }
