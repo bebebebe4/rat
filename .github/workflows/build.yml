@@ -9,11 +9,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install vcpkg deps
-        run: |
-          vcpkg install ixwebsocket:x64-windows
       - name: Configure
-        run: cmake -S agent -B agent/build -G "Visual Studio 17 2022" -A x64 -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
+        run: cmake -S agent -B agent/build
       - name: Build
         run: cmake --build agent/build --config Release
       - name: Upload artifact
