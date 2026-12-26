@@ -1,4 +1,4 @@
-// index.js — signaling + раздача html, Node 18+, npm i ws
+// index.js — signaling + статика, Node 18+, npm i ws
 const { WebSocketServer } = require('ws');
 const http = require('http');
 const fs = require('fs');
@@ -44,7 +44,6 @@ wss.on('connection', ws => {
       return;
     }
 
-    // агент отвечает напрямую на свой id
     if (m.to) {
       const t = clients.get(m.to);
       if (t && t.readyState === 1) t.send(JSON.stringify(m));
